@@ -8,9 +8,10 @@ Logs Gemini Web (`gemini.google.com`) conversations directly into your local CC 
    - Hooks `fetch` and `XMLHttpRequest` for Gemini Web generation requests, with a MutationObserver DOM fallback tracker.
    - Measures TTFT (`first_token_ms`), total `latency_ms`, and HTTP `status_code`.
    - Estimates CJK-aware input/output tokens (deduplicating Gemini's cumulative stream frames).
+   - Estimates Gemini API-style implicit prefix caching (`cache_read_tokens` within a 5-minute TTL for prefixes >= 1024 tokens on the same session and model; `cache_creation_tokens` is strictly `0`, matching `input_token_semantics = 2`).
    - Sends telemetry via `GM_xmlhttpRequest` to local bridge port `127.0.0.1:15729` (`/ingest`).
 2. **`server.py`** (Zero-dependency Python 3 bridge):
-   - Looks up unit prices from CC Switch's `model_pricing` table.
+   - Looks up unit prices from CC Switch's `model_pricing` table (input, output, and cache read rates).
    - Inserts WAL-safe rows into `proxy_request_logs` with `app_type='gemini'`, `provider_id='gemini-official'`, `provider_type='gemini_web'`, and `data_source='proxy'`.
    - Serves the userscript directly at `127.0.0.1:15729/gemini-web-tracker.user.js` for 1-click Tampermonkey installation.
 

@@ -198,6 +198,8 @@ def insert_usage_log(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         "pricing_model": pricing_model,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_creation_tokens": cache_creation_tokens,
         "total_cost_usd": format_decimal(total_cost),
         "latency_ms": latency_ms,
         "first_token_ms": first_token_ms,
@@ -265,7 +267,8 @@ def make_handler(db_path: Path):
                             dict(r)
                             for r in conn.execute(
                                 """
-                                SELECT request_id, model, input_tokens, output_tokens, total_cost_usd,
+                                SELECT request_id, model, input_tokens, output_tokens,
+                                       cache_read_tokens, cache_creation_tokens, total_cost_usd,
                                        latency_ms, first_token_ms, status_code, session_id, created_at
                                 FROM proxy_request_logs
                                 WHERE provider_type = ?
@@ -315,8 +318,8 @@ def make_handler(db_path: Path):
 
                 result = insert_usage_log(db_path, payload)
                 print(
-                    f"[ingest] {result['model']} | in={result['input_tokens']} out={result['output_tokens']} "
-                    f"| ttft={result['first_token_ms']}ms total={result['latency_ms']}ms "
+                    f"[ingest] {result['model']} | in={result['input_tokens']} cr={result['cache_read_tokens']} "
+                    f"out={result['output_tokens']} | ttft={result['first_token_ms']}ms total={result['latency_ms']}ms "
                     f"| ${result['total_cost_usd']} | HTTP {result['status_code']}",
                     flush=True,
                 )
