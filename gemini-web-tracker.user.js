@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web -> CC Switch Usage Tracker
-// @namespace    local.gemini-web-ccswitch-tracker
-// @version      1.2.0
-// @description  Captures Gemini Web generation requests (network hook + DOM fallback, Gemini implicit cache estimation) and logs them to CC Switch SQLite via local bridge.
+// @namespace    local.gemini-web-usage-tracker
+// @version      1.3.0
+// @description  Captures Gemini Web generation requests (network hook + session-isolated DOM fallback, Gemini implicit cache estimation) and logs them to CC Switch SQLite via local bridge.
 // @match        *://gemini.google.com/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
@@ -31,6 +31,13 @@
   const CACHE_TTL_SEC = 300; // 5 minutes hot prefix window
   const MAX_CACHED_SESSIONS = 60;
 
+  // Multi-conversation isolation & navigation grace parameters
+  const ROUTE_SETTLE_GRACE_MS = 650;
+  const DOM_SETTLE_DELAY_MS = 1600;
+  const PAUSED_TURN_TTL_MS = 15 * 60 * 1000; // 15 minutes
+  const PENDING_SUBMIT_TTL_MS = 120 * 1000;
+  const SIDEBAR_CLICK_WINDOW_MS = 1500;
+
   // Map common Gemini Web UI model labels to CC Switch model_pricing IDs
   const MODEL_LABEL_MAP = [
     [/argon/i, 'gemini-4-argon'],
@@ -52,9 +59,16 @@
   ];
 
   let badgeEl = null;
-  let lastNetworkIngestAt = 0;
-  let lastDomIngestAt = 0;
-  let pendingSubmit = null;
+  let lastKnownPath = location.pathname;
+  let routeChangedAt = 0;
+  let lastConversationClickAt = 0;
+
+  // Session-isolated state maps
+  const pendingSubmits = new Map(); // sessionId -> PendingSubmit
+  const activeDomTurns = new Map(); // sessionId -> DomTurnState
+  const activeNetRequests = new Set(); // Set<NetRequestCtx>
+  const lastNetworkIngestBySession = new Map(); // sessionId -> epoch ms
+  const lastDomIngestBySession = new Map(); // sessionId -> epoch ms
 
   function getConfiguredModel() {
     const override = (GM_getValue(MODEL_STORAGE_KEY, '') || '').trim();
@@ -85,9 +99,13 @@
     return '';
   }
 
-  function getSessionId() {
-    const match = location.pathname.match(/\/app\/([a-zA-Z0-9_-]+)/);
+  function getSessionIdFromPath(pathname = location.pathname) {
+    const match = String(pathname || '').match(/\/app\/([a-zA-Z0-9_-]+)/);
     return match ? `gemini-web:${match[1]}` : 'gemini-web:new';
+  }
+
+  function getSessionId() {
+    return getSessionIdFromPath(location.pathname);
   }
 
   function loadSessionCacheMap() {
@@ -219,6 +237,18 @@
     }
   }
 
+  // Extract conversation ID (c_<hex>) directly from Gemini StreamGenerate payload
+  function extractSessionIdFromStream(rawStreamText) {
+    if (!rawStreamText) return '';
+    try {
+      const m = rawStreamText.match(/\\?"c_([a-zA-Z0-9_-]{8,})\\?"/);
+      if (m && m[1]) {
+        return `gemini-web:${m[1]}`;
+      }
+    } catch (_) {}
+    return '';
+  }
+
   function getPromptInputText() {
     try {
       const selectors = [
@@ -316,7 +346,8 @@
 
   // Gemini StreamGenerate sends cumulative text snapshots across chunks.
   // Extract the longest response text snapshot rather than summing all frames.
-  function extractLongestTextFromStream(rawStreamText) {
+  // Only fall back to reading DOM if the user is still viewing the same conversation!
+  function extractLongestTextFromStream(rawStreamText, expectedSessionId) {
     let best = '';
     try {
       const lines = rawStreamText.split('\n');
@@ -349,7 +380,7 @@
       }
     } catch (_) {}
 
-    if (!best) {
+    if (!best && expectedSessionId && getSessionId() === expectedSessionId) {
       const responses = getResponseNodes();
       if (responses.length > 0) {
         best = getResponseText(responses[responses.length - 1]);
@@ -364,22 +395,188 @@
     badgeEl.style.borderColor = ok ? '#22c55e' : '#ef4444';
   }
 
+  function countBackgroundActive(excludeSessionId) {
+    const activeSessions = new Set();
+    for (const req of activeNetRequests) {
+      if (req.sessionId && req.sessionId !== excludeSessionId) {
+        activeSessions.add(req.sessionId);
+      }
+    }
+    for (const [sid, turn] of activeDomTurns.entries()) {
+      if (sid !== excludeSessionId && turn) {
+        activeSessions.add(sid);
+      }
+    }
+    return activeSessions.size;
+  }
+
+  function hasActiveNetRequestForSession(sessionId) {
+    for (const req of activeNetRequests) {
+      if (req.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  function clearDomTurn(sessionId) {
+    const turn = activeDomTurns.get(sessionId);
+    if (!turn) return;
+    if (turn.settleTimer) {
+      clearTimeout(turn.settleTimer);
+      turn.settleTimer = null;
+    }
+    activeDomTurns.delete(sessionId);
+  }
+
+  function pruneStaleTurns() {
+    const now = performance.now();
+    for (const [sid, turn] of activeDomTurns.entries()) {
+      if (turn.state === 'paused' && now - (turn.pausedAt || turn.lastUpdateAt) > PAUSED_TURN_TTL_MS) {
+        clearDomTurn(sid);
+      }
+    }
+  }
+
+  function refreshBadgeForCurrentRoute() {
+    const currentSid = getSessionId();
+    const bgCount = countBackgroundActive(currentSid);
+    const currentTurn = activeDomTurns.get(currentSid);
+    const hasNetHere = hasActiveNetRequestForSession(currentSid);
+
+    if (hasNetHere) {
+      const suffix = bgCount > 0 ? ` (+${bgCount} bg)` : '';
+      updateBadge(`CC Switch: streaming (${getConfiguredModel()})${suffix}...`, true);
+    } else if (currentTurn && currentTurn.state === 'active') {
+      const suffix = bgCount > 0 ? ` (+${bgCount} bg)` : '';
+      updateBadge(`CC Switch: tracking (${currentTurn.model})${suffix}...`, true);
+    } else if (bgCount > 0) {
+      updateBadge(`CC Switch: ready (${bgCount} bg tracking)`, true);
+    } else {
+      updateBadge(`CC Switch: connected (${getConfiguredModel()})`, true);
+    }
+  }
+
+  // Handle SPA route transitions cleanly so switching conversations never corrupts tracking
+  function handleRouteChange(newPath) {
+    if (newPath === lastKnownPath) return;
+    const prevPath = lastKnownPath;
+    const prevSid = getSessionIdFromPath(prevPath);
+    const nextSid = getSessionIdFromPath(newPath);
+    lastKnownPath = newPath;
+    routeChangedAt = performance.now();
+
+    if (prevSid === nextSid) return;
+
+    pruneStaleTurns();
+
+    // Case 1: New chat (/app) automatically assigned a conversation ID (/app/<id>) after submit.
+    // Guard against the user manually clicking a history item in the sidebar from /app.
+    const isLikelyNewChatRedirect =
+      prevSid === 'gemini-web:new' &&
+      nextSid !== 'gemini-web:new' &&
+      Date.now() - lastConversationClickAt > SIDEBAR_CLICK_WINDOW_MS &&
+      (pendingSubmits.has('gemini-web:new') ||
+        activeDomTurns.has('gemini-web:new') ||
+        hasActiveNetRequestForSession('gemini-web:new'));
+
+    if (isLikelyNewChatRedirect) {
+      if (pendingSubmits.has('gemini-web:new')) {
+        const ps = pendingSubmits.get('gemini-web:new');
+        pendingSubmits.delete('gemini-web:new');
+        ps.sessionId = nextSid;
+        pendingSubmits.set(nextSid, ps);
+      }
+      if (activeDomTurns.has('gemini-web:new')) {
+        const turn = activeDomTurns.get('gemini-web:new');
+        activeDomTurns.delete('gemini-web:new');
+        turn.sessionId = nextSid;
+        activeDomTurns.set(nextSid, turn);
+      }
+      for (const req of activeNetRequests) {
+        if (req.sessionId === 'gemini-web:new') {
+          req.sessionId = nextSid;
+        }
+      }
+      return;
+    }
+
+    // Case 2: User navigated to a different conversation (A -> B).
+    // Pause A's DOM turn (clear its settle timer so it NEVER falsely finalizes on B's page!)
+    const prevTurn = activeDomTurns.get(prevSid);
+    if (prevTurn) {
+      if (prevTurn.settleTimer) {
+        clearTimeout(prevTurn.settleTimer);
+        prevTurn.settleTimer = null;
+      }
+      prevTurn.state = 'paused';
+      prevTurn.pausedAt = performance.now();
+      prevTurn.node = null; // Detached when Angular swaps route views
+      prevTurn.baselineLastNode = null; // Old DOM refs become stale across route reloads
+    }
+
+    refreshBadgeForCurrentRoute();
+  }
+
+  function installNavigationHook() {
+    const targetWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const hist = targetWin.history;
+    if (hist && !hist.__ccswitchNavHooked) {
+      const origPush = hist.pushState;
+      const origReplace = hist.replaceState;
+      hist.pushState = function () {
+        const res = origPush.apply(this, arguments);
+        handleRouteChange(location.pathname);
+        return res;
+      };
+      hist.replaceState = function () {
+        const res = origReplace.apply(this, arguments);
+        handleRouteChange(location.pathname);
+        return res;
+      };
+      hist.__ccswitchNavHooked = true;
+    }
+
+    targetWin.addEventListener('popstate', () => {
+      handleRouteChange(location.pathname);
+    });
+
+    // Detect sidebar / conversation list clicks to distinguish manual switch from new-chat redirect
+    document.addEventListener(
+      'click',
+      (e) => {
+        const target = e.target && e.target.closest
+          ? e.target.closest('a[href*="/app/"], [data-test-id="conversation"], .conversation, [role="listitem"]')
+          : null;
+        if (target) {
+          lastConversationClickAt = Date.now();
+        }
+      },
+      true
+    );
+  }
+
   function sendToBridge(record, source = 'net', cacheMeta = null) {
     const now = Date.now();
+    const sid = record.session_id || 'gemini-web:new';
+
     if (source === 'net') {
-      lastNetworkIngestAt = now;
+      lastNetworkIngestBySession.set(sid, now);
+      // Network hook owns this turn; cancel any parallel DOM fallback for the same session
+      clearDomTurn(sid);
+      pendingSubmits.delete(sid);
     } else if (source === 'dom') {
-      if (now - lastNetworkIngestAt < 8000 || now - lastDomIngestAt < 2500) {
+      const lastNet = lastNetworkIngestBySession.get(sid) || 0;
+      const lastDom = lastDomIngestBySession.get(sid) || 0;
+      if (now - lastNet < 10000 || now - lastDom < 2500) {
         return;
       }
-      lastDomIngestAt = now;
+      lastDomIngestBySession.set(sid, now);
     }
 
     if (record.status_code === 200 && cacheMeta) {
       const completedAtSec = Math.floor(now / 1000);
-      const finalSessionId = getSessionId() !== 'gemini-web:new' ? getSessionId() : record.session_id;
+      // Strictly use the request's own session_id, never the currently viewed route's session_id
       recordSessionPrefixCache(
-        finalSessionId,
+        sid,
         record.model,
         cacheMeta.totalInputTokens,
         record.output_tokens,
@@ -399,16 +596,17 @@
             const genSec = Math.max(0.1, (record.latency_ms - (record.first_token_ms || 0)) / 1000);
             const tps = Math.round(record.output_tokens / genSec);
             const cr = data.cache_read_tokens || 0;
+            const bgTag = sid !== getSessionId() ? ' [bg]' : '';
             if (cr > 0) {
               const totalIn = (data.input_tokens || 0) + cr;
               const hitPct = Math.round((cr / Math.max(1, totalIn)) * 100);
               updateBadge(
-                `CC Switch: ${data.model} | ${data.input_tokens}+${cr}c/${data.output_tokens} tok (${hitPct}% hit) | ${tps} tok/s | $${data.total_cost_usd}`,
+                `CC Switch${bgTag}: ${data.model} | ${data.input_tokens}+${cr}c/${data.output_tokens} tok (${hitPct}% hit) | ${tps} tok/s | $${data.total_cost_usd}`,
                 true
               );
             } else {
               updateBadge(
-                `CC Switch: ${data.model} | ${data.input_tokens}/${data.output_tokens} tok | ${tps} tok/s | $${data.total_cost_usd}`,
+                `CC Switch${bgTag}: ${data.model} | ${data.input_tokens}/${data.output_tokens} tok | ${tps} tok/s | $${data.total_cost_usd}`,
                 true
               );
             }
@@ -421,6 +619,21 @@
         updateBadge('CC Switch: bridge offline (127.0.0.1:15729)', false);
       },
     });
+  }
+
+  function resolveNetFinalSessionId(reqCtx, rawText) {
+    // 1. If the request started on an existing conversation, lock to it permanently
+    if (reqCtx.initialSessionId && reqCtx.initialSessionId !== 'gemini-web:new') {
+      return reqCtx.initialSessionId;
+    }
+    // 2. If it started on /app (new chat), prefer session ID extracted from the response stream
+    const fromStream = extractSessionIdFromStream(rawText);
+    if (fromStream) return fromStream;
+    // 3. Otherwise use the migrated sessionId (only updated on genuine new-chat redirect)
+    if (reqCtx.sessionId && reqCtx.sessionId !== 'gemini-web:new') {
+      return reqCtx.sessionId;
+    }
+    return 'gemini-web:new';
   }
 
   function installFetchHook() {
@@ -436,12 +649,16 @@
 
       const tStart = performance.now();
       const createdAt = Math.floor(Date.now() / 1000);
-      const promptText = extractPromptFromBody(init && init.body) || (pendingSubmit && pendingSubmit.promptText) || '';
+      const initialSessionId = getSessionId();
+      const pending = pendingSubmits.get(initialSessionId);
+      const promptText = extractPromptFromBody(init && init.body) || (pending && pending.promptText) || '';
       const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false);
       const model = getConfiguredModel();
-      const sessionId = getSessionId();
-      const split = splitGeminiCacheTokens(sessionId, model, totalInputTokens, promptTokens, createdAt);
-      updateBadge(`CC Switch: streaming (${model})...`, true);
+      const split = splitGeminiCacheTokens(initialSessionId, model, totalInputTokens, promptTokens, createdAt);
+
+      const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart };
+      activeNetRequests.add(reqCtx);
+      refreshBadgeForCurrentRoute();
 
       return origFetch.apply(this, arguments).then(
         (response) => {
@@ -451,7 +668,9 @@
             const reader = clone.body && clone.body.getReader ? clone.body.getReader() : null;
 
             if (!reader) {
+              activeNetRequests.delete(reqCtx);
               const latencyMs = Math.round(performance.now() - tStart);
+              const finalSessionId = resolveNetFinalSessionId(reqCtx, '');
               sendToBridge(
                 {
                   model,
@@ -463,7 +682,7 @@
                   latency_ms: latencyMs,
                   first_token_ms: null,
                   status_code: status,
-                  session_id: getSessionId() !== 'gemini-web:new' ? getSessionId() : sessionId,
+                  session_id: finalSessionId,
                   created_at: createdAt,
                 },
                 'net',
@@ -487,11 +706,12 @@
                     firstTokenMs = Math.round(performance.now() - tStart);
                   }
                 }
+                activeNetRequests.delete(reqCtx);
                 const latencyMs = Math.round(performance.now() - tStart);
                 setTimeout(() => {
-                  const outputText = extractLongestTextFromStream(rawText);
+                  const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
+                  const outputText = extractLongestTextFromStream(rawText, finalSessionId);
                   const outputTokens = estimateTokens(outputText);
-                  const finalSessionId = getSessionId() !== 'gemini-web:new' ? getSessionId() : sessionId;
                   sendToBridge(
                     {
                       model,
@@ -511,7 +731,9 @@
                   );
                 }, 150);
               } catch (err) {
+                activeNetRequests.delete(reqCtx);
                 const latencyMs = Math.round(performance.now() - tStart);
+                const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
                 sendToBridge(
                   {
                     model,
@@ -524,18 +746,22 @@
                     first_token_ms: firstTokenMs,
                     status_code: status || 500,
                     error_message: String(err),
-                    session_id: sessionId,
+                    session_id: finalSessionId,
                     created_at: createdAt,
                   },
                   'net'
                 );
               }
             })();
-          } catch (_) {}
+          } catch (_) {
+            activeNetRequests.delete(reqCtx);
+          }
           return response;
         },
         (err) => {
+          activeNetRequests.delete(reqCtx);
           const latencyMs = Math.round(performance.now() - tStart);
+          const finalSessionId = resolveNetFinalSessionId(reqCtx, '');
           sendToBridge(
             {
               model,
@@ -548,7 +774,7 @@
               first_token_ms: null,
               status_code: 0,
               error_message: String(err),
-              session_id: sessionId,
+              session_id: finalSessionId,
               created_at: createdAt,
             },
             'net'
@@ -579,13 +805,17 @@
       if (isGenerationEndpoint(this.__ccswitchUrl)) {
         const tStart = performance.now();
         const createdAt = Math.floor(Date.now() / 1000);
-        const promptText = extractPromptFromBody(body) || (pendingSubmit && pendingSubmit.promptText) || '';
+        const initialSessionId = getSessionId();
+        const pending = pendingSubmits.get(initialSessionId);
+        const promptText = extractPromptFromBody(body) || (pending && pending.promptText) || '';
         const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false);
         const model = getConfiguredModel();
-        const sessionId = getSessionId();
-        const split = splitGeminiCacheTokens(sessionId, model, totalInputTokens, promptTokens, createdAt);
+        const split = splitGeminiCacheTokens(initialSessionId, model, totalInputTokens, promptTokens, createdAt);
         let firstTokenMs = null;
-        updateBadge(`CC Switch: streaming (${model})...`, true);
+
+        const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart };
+        activeNetRequests.add(reqCtx);
+        refreshBadgeForCurrentRoute();
 
         this.addEventListener('readystatechange', () => {
           if (this.readyState === 3 && firstTokenMs === null) {
@@ -593,13 +823,14 @@
               firstTokenMs = Math.round(performance.now() - tStart);
             }
           } else if (this.readyState === 4) {
+            activeNetRequests.delete(reqCtx);
             const latencyMs = Math.round(performance.now() - tStart);
             const rawText = this.responseText || '';
             const status = this.status || 200;
             setTimeout(() => {
-              const outputText = extractLongestTextFromStream(rawText);
+              const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
+              const outputText = extractLongestTextFromStream(rawText, finalSessionId);
               const outputTokens = estimateTokens(outputText);
-              const finalSessionId = getSessionId() !== 'gemini-web:new' ? getSessionId() : sessionId;
               sendToBridge(
                 {
                   model,
@@ -627,30 +858,33 @@
     XHR.prototype.__ccswitchHooked = true;
   }
 
-  // DOM-based fallback tracker: catches replies even if Google changes RPC URLs or MV3 sandbox isolates fetch/XHR
+  // Session-isolated DOM-based fallback tracker:
+  // Catches replies even if Google changes RPC URLs or MV3 sandbox isolates fetch/XHR,
+  // while pausing/resuming cleanly across conversation switches without false completions or duplicate records.
   function installDomFallbackTracker() {
-    let activeTurn = null;
-    let settleTimer = null;
-    let lastKnownPath = location.pathname;
-
     function markUserSubmit() {
       const promptText = getPromptInputText();
       if (!promptText) return;
+      const sessionId = getSessionId();
       const nodes = getResponseNodes();
       const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
-      pendingSubmit = {
+      const inputSnapshot = estimateTotalInputTokens(promptText, false);
+      const captured = {
         tStart: performance.now(),
         createdAt: Math.floor(Date.now() / 1000),
         promptText,
-        sessionId: getSessionId(),
+        sessionId,
         baselineCount: nodes.length,
         baselineLastNode: lastNode,
         baselineLastTextLen: lastNode ? getResponseText(lastNode).length : 0,
+        inputSnapshot,
       };
-      const captured = pendingSubmit;
+      pendingSubmits.set(sessionId, captured);
       setTimeout(() => {
-        if (pendingSubmit === captured) pendingSubmit = null;
-      }, 120000);
+        if (pendingSubmits.get(captured.sessionId) === captured) {
+          pendingSubmits.delete(captured.sessionId);
+        }
+      }, PENDING_SUBMIT_TTL_MS);
     }
 
     document.addEventListener(
@@ -676,37 +910,52 @@
       true
     );
 
-    function finalizeDomTurn() {
-      if (!activeTurn) return;
-      const turn = activeTurn;
+    function scheduleSettle(turn) {
+      if (!turn || turn.state !== 'active') return;
+      if (turn.settleTimer) clearTimeout(turn.settleTimer);
+      turn.settleTimer = setTimeout(() => finalizeDomTurn(turn), DOM_SETTLE_DELAY_MS);
+    }
+
+    function finalizeDomTurn(turn) {
+      if (!turn) return;
+      // Strict guard: only finalize if this turn is still active AND the user is currently on its conversation!
+      if (activeDomTurns.get(turn.sessionId) !== turn || turn.state !== 'active') return;
+      if (getSessionId() !== turn.sessionId) {
+        if (turn.settleTimer) {
+          clearTimeout(turn.settleTimer);
+          turn.settleTimer = null;
+        }
+        turn.state = 'paused';
+        turn.pausedAt = performance.now();
+        turn.node = null;
+        turn.baselineLastNode = null;
+        return;
+      }
+
+      if (isGeneratingInDOM()) {
+        scheduleSettle(turn);
+        return;
+      }
+
       const nodes = getResponseNodes();
       const targetNode = turn.node && document.contains(turn.node)
         ? turn.node
         : (nodes.length > turn.baselineCount ? nodes[nodes.length - 1] : null);
-      const outputText = getResponseText(targetNode);
+      const outputText = getResponseText(targetNode) || turn.lastText || '';
 
-      if (isGeneratingInDOM()) {
-        scheduleSettle();
-        return;
-      }
+      clearDomTurn(turn.sessionId);
+      pendingSubmits.delete(turn.sessionId);
 
-      activeTurn = null;
-      pendingSubmit = null;
-      if (settleTimer) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
-      }
-
-      // Skip if network hook already reported this turn
-      if (Date.now() - lastNetworkIngestAt < 8000) return;
+      // Skip if network hook already reported this session's turn
+      const lastNet = lastNetworkIngestBySession.get(turn.sessionId) || 0;
+      if (Date.now() - lastNet < 10000) return;
       if (!outputText || outputText.length < 1) return;
 
       const latencyMs = Math.max(100, Math.round(turn.lastUpdateAt - turn.tStart));
       const firstTokenMs = turn.firstTokenMs !== null ? Math.min(turn.firstTokenMs, latencyMs) : null;
-      const { totalInputTokens, promptTokens } = estimateTotalInputTokens(turn.promptText, true);
+      const { totalInputTokens, promptTokens } = turn.inputSnapshot || estimateTotalInputTokens(turn.promptText, true);
       const outputTokens = estimateTokens(outputText);
-      const finalSessionId = getSessionId() !== 'gemini-web:new' ? getSessionId() : turn.sessionId;
-      const split = splitGeminiCacheTokens(finalSessionId, turn.model, totalInputTokens, promptTokens, turn.createdAt);
+      const split = splitGeminiCacheTokens(turn.sessionId, turn.model, totalInputTokens, promptTokens, turn.createdAt);
 
       sendToBridge(
         {
@@ -719,7 +968,7 @@
           latency_ms: latencyMs,
           first_token_ms: firstTokenMs,
           status_code: 200,
-          session_id: finalSessionId,
+          session_id: turn.sessionId,
           created_at: turn.createdAt,
         },
         'dom',
@@ -727,17 +976,20 @@
       );
     }
 
-    function scheduleSettle() {
-      if (settleTimer) clearTimeout(settleTimer);
-      settleTimer = setTimeout(finalizeDomTurn, 1600);
-    }
-
     function checkDomProgress() {
       if (location.pathname !== lastKnownPath) {
-        lastKnownPath = location.pathname;
-        if (!pendingSubmit && activeTurn) {
-          activeTurn = null;
-        }
+        handleRouteChange(location.pathname);
+      }
+
+      const nowPerf = performance.now();
+      const currentSid = getSessionId();
+      const existingTurn = activeDomTurns.get(currentSid);
+      const pending = pendingSubmits.get(currentSid);
+
+      // Wait briefly after a route switch for Angular to finish swapping DOM nodes
+      // so stale stop-icons or previous conversation nodes don't trigger false starts.
+      if (nowPerf - routeChangedAt < ROUTE_SETTLE_GRACE_MS && !pending) {
+        return;
       }
 
       const generating = isGeneratingInDOM();
@@ -745,66 +997,106 @@
       const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
       const lastText = getResponseText(lastNode);
 
-      if (!activeTurn) {
-        const hasNewResponseNode =
-          pendingSubmit &&
-          (nodes.length > pendingSubmit.baselineCount ||
-            (lastNode && lastNode !== pendingSubmit.baselineLastNode));
+      // Case A: Returning to a conversation that was paused when user switched away
+      if (existingTurn && existingTurn.state === 'paused') {
+        existingTurn.state = 'active';
+        existingTurn.pausedAt = null;
+        if (lastNode && (nodes.length > existingTurn.baselineCount || existingTurn.baselineCount === 0)) {
+          existingTurn.node = lastNode;
+          if (lastText.length > existingTurn.lastTextLen) {
+            existingTurn.lastText = lastText;
+            existingTurn.lastTextLen = lastText.length;
+            existingTurn.lastUpdateAt = nowPerf;
+            if (existingTurn.firstTokenMs === null && lastText.length >= 4) {
+              existingTurn.firstTokenMs = Math.max(50, Math.round(nowPerf - existingTurn.tStart));
+            }
+          }
+        }
+        refreshBadgeForCurrentRoute();
+        scheduleSettle(existingTurn);
+        return;
+      }
+
+      // Case B: No active turn for this conversation yet
+      if (!existingTurn) {
+        // If a network request is already actively tracking this session, no need to start a duplicate DOM turn
+        // unless we want DOM as backup; starting it is fine only when generating or new response node appears.
+        const hasNewResponseNode = Boolean(
+          pending &&
+          (nodes.length > pending.baselineCount ||
+            (lastNode && lastNode !== pending.baselineLastNode))
+        );
 
         if (generating || hasNewResponseNode) {
-          const tStart = pendingSubmit ? pendingSubmit.tStart : performance.now();
-          const createdAt = pendingSubmit ? pendingSubmit.createdAt : Math.floor(Date.now() / 1000);
-          const promptText = pendingSubmit ? pendingSubmit.promptText : '';
-          const sessionId = pendingSubmit ? pendingSubmit.sessionId : getSessionId();
-          const baselineCount = pendingSubmit ? pendingSubmit.baselineCount : nodes.length;
-          const baselineLastNode = pendingSubmit ? pendingSubmit.baselineLastNode : lastNode;
+          // If this session was just ingested by network hook, do not re-create a DOM turn
+          const lastNet = lastNetworkIngestBySession.get(currentSid) || 0;
+          if (!pending && Date.now() - lastNet < 10000) return;
+
+          const tStart = pending ? pending.tStart : nowPerf;
+          const createdAt = pending ? pending.createdAt : Math.floor(Date.now() / 1000);
+          const promptText = pending ? pending.promptText : getLastUserQueryText();
+          const baselineCount = pending ? pending.baselineCount : Math.max(0, nodes.length - 1);
+          const baselineLastNode = pending ? pending.baselineLastNode : null;
           const model = getConfiguredModel();
+          const inputSnapshot = pending && pending.inputSnapshot
+            ? pending.inputSnapshot
+            : estimateTotalInputTokens(promptText, true);
 
           const isAlreadyNewNode = Boolean(
             lastNode && (nodes.length > baselineCount || lastNode !== baselineLastNode)
           );
 
-          activeTurn = {
+          const newTurn = {
+            sessionId: currentSid,
+            state: 'active',
+            pausedAt: null,
+            settleTimer: null,
             tStart,
             createdAt,
             promptText,
-            sessionId,
             model,
             baselineCount,
             baselineLastNode,
+            inputSnapshot,
             node: isAlreadyNewNode ? lastNode : null,
             firstTokenMs:
               isAlreadyNewNode && lastText.length >= 4
-                ? Math.max(50, Math.round(performance.now() - tStart))
+                ? Math.max(50, Math.round(nowPerf - tStart))
                 : null,
+            lastText: isAlreadyNewNode ? lastText : '',
             lastTextLen: isAlreadyNewNode ? lastText.length : 0,
-            lastUpdateAt: performance.now(),
+            lastUpdateAt: nowPerf,
           };
-          updateBadge(`CC Switch: tracking (${model})...`, true);
-          scheduleSettle();
+          activeDomTurns.set(currentSid, newTurn);
+          refreshBadgeForCurrentRoute();
+          scheduleSettle(newTurn);
         }
         return;
       }
 
-      // Only track text changes on the new response node (never mistake the previous turn's node for TTFT)
+      // Case C: Active turn on the current conversation — track incremental text updates
       const isNewNode = Boolean(
-        lastNode && (nodes.length > activeTurn.baselineCount || lastNode !== activeTurn.baselineLastNode)
+        lastNode &&
+        (lastNode === existingTurn.node ||
+          nodes.length > existingTurn.baselineCount ||
+          (existingTurn.baselineLastNode !== null && lastNode !== existingTurn.baselineLastNode))
       );
       if (isNewNode) {
-        activeTurn.node = lastNode;
-        if (lastText.length !== activeTurn.lastTextLen) {
-          activeTurn.lastTextLen = lastText.length;
-          activeTurn.lastUpdateAt = performance.now();
-          if (activeTurn.firstTokenMs === null && lastText.length >= 4) {
-            activeTurn.firstTokenMs = Math.max(50, Math.round(performance.now() - activeTurn.tStart));
+        existingTurn.node = lastNode;
+        if (lastText.length !== existingTurn.lastTextLen) {
+          existingTurn.lastText = lastText;
+          existingTurn.lastTextLen = lastText.length;
+          existingTurn.lastUpdateAt = nowPerf;
+          if (existingTurn.firstTokenMs === null && lastText.length >= 4) {
+            existingTurn.firstTokenMs = Math.max(50, Math.round(nowPerf - existingTurn.tStart));
           }
-          scheduleSettle();
+          scheduleSettle(existingTurn);
           return;
         }
       }
 
       if (generating) {
-        scheduleSettle();
+        scheduleSettle(existingTurn);
       }
     }
 
@@ -826,6 +1118,18 @@
     } else {
       document.addEventListener('DOMContentLoaded', startObserver);
     }
+
+    // Periodic safety check in case a resumed conversation finishes without firing a DOM mutation
+    setInterval(() => {
+      if (location.pathname !== lastKnownPath) {
+        handleRouteChange(location.pathname);
+      }
+      const currentSid = getSessionId();
+      const turn = activeDomTurns.get(currentSid);
+      if (turn && turn.state === 'paused' && performance.now() - routeChangedAt >= ROUTE_SETTLE_GRACE_MS) {
+        checkDomProgress();
+      }
+    }, 500);
   }
 
   function mountBadge() {
@@ -862,7 +1166,7 @@
       url: HEALTH_URL,
       onload(res) {
         if (res.status === 200) {
-          updateBadge(`CC Switch: connected (${getConfiguredModel()})`, true);
+          refreshBadgeForCurrentRoute();
         } else {
           updateBadge(`CC Switch: bridge HTTP ${res.status}`, false);
         }
@@ -900,6 +1204,7 @@
     }
   });
 
+  installNavigationHook();
   installFetchHook();
   installXhrHook();
   installDomFallbackTracker();
