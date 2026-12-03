@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Web -> CC Switch Usage Tracker
 // @namespace    local.gemini-web-usage-tracker
-// @version      1.4.0
+// @version      1.4.1
 // @description  Captures Gemini Web generation requests with SentencePiece-calibrated token estimation (text, code, digits, thoughts, attachments, DOM markdown compensation, and monotonic multi-turn context) and logs them to CC Switch SQLite via local bridge.
 // @match        *://gemini.google.com/*
 // @run-at       document-start
@@ -352,61 +352,72 @@
   }
 
   // Estimate multimodal attachment tokens (images, PDFs, code/text files, audio, video) inside a container
+  // Strict heuristics prevent UI buttons (e.g. "Add attachment" / avatars / icons) from being miscounted.
   function estimateAttachmentTokensInContainer(container) {
     if (!container) return 0;
     let total = 0;
     const countedEls = new Set();
 
     try {
-      // 1. Uploaded images (exclude tiny UI icons / avatars)
+      // 1. Uploaded images (strictly exclude UI icons, model logos, and user avatars)
       const imgs = container.querySelectorAll('img');
       for (const img of imgs) {
+        if (img.closest && img.closest('button, [role="button"], .avatar, .logo')) continue;
         const w = img.naturalWidth || img.width || img.clientWidth || 0;
         const h = img.naturalHeight || img.height || img.clientHeight || 0;
         const src = img.getAttribute('src') || '';
         const alt = (img.getAttribute('alt') || '').toLowerCase();
-        if (w > 0 && w < 48 && h > 0 && h < 48) continue;
-        if (/avatar|profile|icon|logo/i.test(alt) || /googleusercontent\.com\/a\//i.test(src)) continue;
-        if (src.startsWith('blob:') || src.startsWith('data:image/') || w >= 64 || h >= 64) {
-          // High-res images can tile into multiple 768x768 crops (~258 tokens each)
+        if (w > 0 && w < 80 && h > 0 && h < 80) continue;
+        if (/avatar|profile|icon|logo|badge|emoji/i.test(alt)) continue;
+        if (/googleusercontent\.com\/a\/|gstatic\.com\/lamda\/images/i.test(src)) continue;
+        const isUploadedSrc =
+          src.startsWith('blob:') ||
+          src.startsWith('data:image/') ||
+          /googleusercontent\.com\/gg/i.test(src);
+        if (isUploadedSrc || (w >= 120 && h >= 120)) {
           const tiles = w > 1024 || h > 1024 ? Math.min(4, Math.ceil((w * h) / (768 * 768))) : 1;
           total += tiles * TOKENS_PER_IMAGE_BASE;
           countedEls.add(img);
         }
       }
 
-      // 2. File chips / uploaded document previews
+      // 2. Uploaded file preview chips (must look like an actual file with extension or size, never a toolbar button)
       const fileSelectors = [
         'uploader-file-preview',
-        '[data-test-id*="file-preview" i]',
-        '[data-test-id*="attachment" i]',
+        'file-preview',
         '.file-preview-container',
-        '.attachment-chip',
-        '.file-chip',
+        '.uploaded-file-chip',
+        '[data-test-id="file-preview"]',
+        '[data-test-id="uploaded-file"]',
       ];
       for (const sel of fileSelectors) {
         const chips = container.querySelectorAll(sel);
         for (const chip of chips) {
           if (countedEls.has(chip)) continue;
           countedEls.add(chip);
-          // Skip if it's purely wrapping an image we already counted
           if (chip.querySelector('img') && Array.from(chip.querySelectorAll('img')).some((i) => countedEls.has(i))) {
             continue;
           }
-          const label = (chip.innerText || chip.textContent || chip.getAttribute('aria-label') || '').toLowerCase();
-          if (/\.pdf\b|pdf/i.test(label)) {
-            const pageMatch = label.match(/(\d+)\s*(?:pages?|页|p\b)/i);
+          const label = (chip.innerText || chip.textContent || chip.getAttribute('aria-label') || '').trim();
+          const lower = label.toLowerCase();
+          // Must contain a filename extension, explicit file type, or byte size
+          const looksLikeFile =
+            /\.[a-z0-9]{2,5}\b/i.test(lower) ||
+            /\b\d+(?:\.\d+)?\s*(?:kb|mb|gb|pages?|页)\b/i.test(lower);
+          if (!looksLikeFile) continue;
+
+          if (/\.pdf\b/i.test(lower)) {
+            const pageMatch = lower.match(/(\d+)\s*(?:pages?|页|p\b)/i);
             const pages = pageMatch ? Math.max(1, Math.min(500, parseInt(pageMatch[1], 10))) : DEFAULT_PDF_PAGES_ESTIMATE;
             total += pages * TOKENS_PER_PDF_PAGE;
-          } else if (/\.(mp3|wav|m4a|ogg|flac|aac)\b|audio|音频/i.test(label)) {
+          } else if (/\.(mp3|wav|m4a|ogg|flac|aac)\b/i.test(lower)) {
             total += DEFAULT_AUDIO_TOKENS;
-          } else if (/\.(mp4|mov|webm|mkv|avi)\b|video|视频/i.test(label)) {
+          } else if (/\.(mp4|mov|webm|mkv|avi)\b/i.test(lower)) {
             total += DEFAULT_VIDEO_TOKENS;
-          } else if (/\.(png|jpe?g|webp|gif|bmp|heic)\b|image|图片/i.test(label)) {
+          } else if (/\.(png|jpe?g|webp|gif|bmp|heic)\b/i.test(lower)) {
             total += TOKENS_PER_IMAGE_BASE;
           } else {
-            // Code / text / CSV / Office document
-            const sizeMatch = label.match(/(\d+(?:\.\d+)?)\s*(kb|mb|b)\b/i);
+            const sizeMatch = lower.match(/(\d+(?:\.\d+)?)\s*(kb|mb|b)\b/i);
             if (sizeMatch) {
               const num = parseFloat(sizeMatch[1]);
               const unit = sizeMatch[2].toLowerCase();
@@ -425,10 +436,24 @@
 
   function estimateComposerAttachmentTokens() {
     try {
-      const composer =
-        document.querySelector('input-area-v2, .input-area-container, form, fieldset') ||
-        document.querySelector('rich-textarea')?.parentElement?.parentElement;
-      return estimateAttachmentTokensInContainer(composer);
+      // Only inspect dedicated attachment preview trays, never the whole composer/toolbar
+      const traySelectors = [
+        'uploader-file-preview-container',
+        '.file-preview-list',
+        '.input-area-file-previews',
+        'uploader-file-preview',
+      ];
+      let total = 0;
+      const seen = new Set();
+      for (const sel of traySelectors) {
+        const els = document.querySelectorAll(sel);
+        for (const el of els) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          total += estimateAttachmentTokensInContainer(el.parentElement || el);
+        }
+      }
+      return total;
     } catch (_) {
       return 0;
     }
@@ -515,9 +540,15 @@
     return '';
   }
 
+  function getUserQueryNodes() {
+    const primary = document.querySelectorAll('user-query');
+    if (primary.length > 0) return Array.from(primary);
+    return Array.from(document.querySelectorAll('.query-text'));
+  }
+
   function getLastUserQueryText() {
     try {
-      const queries = document.querySelectorAll('user-query, .query-text');
+      const queries = getUserQueryNodes();
       if (queries.length > 0) {
         return (queries[queries.length - 1].innerText || '').trim();
       }
@@ -630,13 +661,21 @@
     return false;
   }
 
+  function isPlaceholderStatusText(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return true;
+    return /^(thinking|analyzing|searching|loading|generating|正在思考|思考中|正在分析|正在搜索|生成中)[\s.。…]*$/i.test(trimmed);
+  }
+
   // Estimate full conversation context visible in DOM + attachments + monotonic session history floor
   function estimateTotalInputTokens(promptText, excludeLastResponse = false, sessionId = null, extraAttachmentTokens = 0) {
     let domTokens = SYSTEM_OVERHEAD_TOKENS;
     let attachmentTokens = Math.max(0, Math.round(extraAttachmentTokens || 0));
+    let lastQueryInDom = '';
 
     try {
-      const queryNodes = Array.from(document.querySelectorAll('user-query, .query-text'));
+      // Strictly deduplicate: never select both <user-query> and its child .query-text!
+      const queryNodes = getUserQueryNodes();
       const respNodes = getResponseNodes();
       const keptRespNodes = excludeLastResponse && respNodes.length > 0
         ? respNodes.slice(0, -1)
@@ -644,7 +683,10 @@
 
       for (const n of queryNodes) {
         const t = (n.innerText || '').trim();
-        if (t) domTokens += estimateTokens(t) + 4; // +4 role/turn framing
+        if (t) {
+          domTokens += estimateTokens(t) + 4; // +4 role/turn framing
+          lastQueryInDom = t;
+        }
         attachmentTokens += estimateAttachmentTokensInContainer(n);
       }
       for (const n of keptRespNodes) {
@@ -654,15 +696,17 @@
       }
     } catch (_) {}
 
-    const effectivePrompt = promptText || getLastUserQueryText();
+    const effectivePrompt = (promptText || lastQueryInDom || '').trim();
     const promptTokens = estimateTokens(effectivePrompt);
     const freshTurnTokens = Math.max(1, promptTokens + Math.max(0, Math.round(extraAttachmentTokens || 0)));
 
-    // If current prompt hasn't been appended to DOM yet (e.g., right on submit), include it
-    let totalInputTokens = domTokens + attachmentTokens;
-    if (domTokens <= SYSTEM_OVERHEAD_TOKENS + promptTokens) {
-      totalInputTokens = Math.max(totalInputTokens, SYSTEM_OVERHEAD_TOKENS + promptTokens + attachmentTokens);
-    }
+    // Only add effectivePrompt if it has not been appended into DOM <user-query> yet (e.g. right on Enter keydown)
+    const promptAlreadyInDom = Boolean(
+      effectivePrompt &&
+      lastQueryInDom &&
+      (lastQueryInDom === effectivePrompt || lastQueryInDom.includes(effectivePrompt.slice(0, 60)))
+    );
+    let totalInputTokens = domTokens + attachmentTokens + (promptAlreadyInDom ? 0 : promptTokens + 4);
 
     // Monotonic context floor: protect against Gemini Web virtual scrolling unloading older turns!
     const sid = sessionId || getSessionId();
@@ -1420,7 +1464,7 @@
             existingTurn.lastText = lastText;
             existingTurn.lastTextLen = lastText.length;
             existingTurn.lastUpdateAt = nowPerf;
-            if (existingTurn.firstTokenMs === null && lastText.length >= 4) {
+            if (existingTurn.firstTokenMs === null && lastText.length >= 4 && !isPlaceholderStatusText(lastText)) {
               existingTurn.firstTokenMs = Math.max(50, Math.round(nowPerf - existingTurn.tStart));
             }
           }
@@ -1470,7 +1514,7 @@
             inputSnapshot,
             node: isAlreadyNewNode ? lastNode : null,
             firstTokenMs:
-              isAlreadyNewNode && lastText.length >= 4
+              isAlreadyNewNode && lastText.length >= 4 && !isPlaceholderStatusText(lastText)
                 ? Math.max(50, Math.round(nowPerf - tStart))
                 : null,
             lastText: isAlreadyNewNode ? lastText : '',
@@ -1497,7 +1541,7 @@
           existingTurn.lastText = lastText;
           existingTurn.lastTextLen = lastText.length;
           existingTurn.lastUpdateAt = nowPerf;
-          if (existingTurn.firstTokenMs === null && lastText.length >= 4) {
+          if (existingTurn.firstTokenMs === null && lastText.length >= 4 && !isPlaceholderStatusText(lastText)) {
             existingTurn.firstTokenMs = Math.max(50, Math.round(nowPerf - existingTurn.tStart));
           }
           scheduleSettle(existingTurn);
