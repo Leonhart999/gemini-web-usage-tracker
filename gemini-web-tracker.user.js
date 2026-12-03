@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Web -> CC Switch Usage Tracker
 // @namespace    local.gemini-web-usage-tracker
-// @version      1.3.0
-// @description  Captures Gemini Web generation requests (network hook + session-isolated DOM fallback, Gemini implicit cache estimation) and logs them to CC Switch SQLite via local bridge.
+// @version      1.4.0
+// @description  Captures Gemini Web generation requests with SentencePiece-calibrated token estimation (text, code, digits, thoughts, attachments, DOM markdown compensation, and monotonic multi-turn context) and logs them to CC Switch SQLite via local bridge.
 // @match        *://gemini.google.com/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
@@ -24,12 +24,14 @@
   const MODEL_STORAGE_KEY = 'ccswitch_gemini_model_override';
   const BADGE_VISIBLE_KEY = 'ccswitch_badge_visible';
 
-  // Gemini API implicit prefix caching estimation parameters
+  // Gemini API implicit prefix caching & session context persistence
   // Strictly follows Gemini API semantics: only cache_read_tokens is populated; cache_creation_tokens is always 0.
-  const CACHE_STATE_KEY = 'ccswitch_gemini_session_cache_v1';
+  const CACHE_STATE_KEY = 'ccswitch_gemini_session_cache_v2';
+  const LEGACY_CACHE_STATE_KEY = 'ccswitch_gemini_session_cache_v1';
   const CACHE_MIN_TOKENS = 1024;
   const CACHE_TTL_SEC = 300; // 5 minutes hot prefix window
-  const MAX_CACHED_SESSIONS = 60;
+  const MAX_CACHED_SESSIONS = 80;
+  const SYSTEM_OVERHEAD_TOKENS = 180; // Baseline Gemini Web system instructions + date/locale framing
 
   // Multi-conversation isolation & navigation grace parameters
   const ROUTE_SETTLE_GRACE_MS = 650;
@@ -37,6 +39,14 @@
   const PAUSED_TURN_TTL_MS = 15 * 60 * 1000; // 15 minutes
   const PENDING_SUBMIT_TTL_MS = 120 * 1000;
   const SIDEBAR_CLICK_WINDOW_MS = 1500;
+
+  // Multimodal token constants (aligned with Gemini official tokenization docs)
+  const TOKENS_PER_IMAGE_BASE = 258;
+  const TOKENS_PER_PDF_PAGE = 258;
+  const DEFAULT_PDF_PAGES_ESTIMATE = 5;
+  const DEFAULT_CODE_FILE_TOKENS = 800;
+  const DEFAULT_AUDIO_TOKENS = 960; // ~30s @ 32 tok/s
+  const DEFAULT_VIDEO_TOKENS = 2630; // ~10s @ 263 tok/s
 
   // Map common Gemini Web UI model labels to CC Switch model_pricing IDs
   const MODEL_LABEL_MAP = [
@@ -69,6 +79,10 @@
   const activeNetRequests = new Set(); // Set<NetRequestCtx>
   const lastNetworkIngestBySession = new Map(); // sessionId -> epoch ms
   const lastDomIngestBySession = new Map(); // sessionId -> epoch ms
+
+  function isThinkingModel(model) {
+    return /neon|argon|carbon|pro|thinking/i.test(String(model || ''));
+  }
 
   function getConfiguredModel() {
     const override = (GM_getValue(MODEL_STORAGE_KEY, '') || '').trim();
@@ -110,7 +124,10 @@
 
   function loadSessionCacheMap() {
     try {
-      const raw = GM_getValue(CACHE_STATE_KEY, '{}');
+      let raw = GM_getValue(CACHE_STATE_KEY, '');
+      if (!raw) {
+        raw = GM_getValue(LEGACY_CACHE_STATE_KEY, '{}');
+      }
       const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
       return parsed && typeof parsed === 'object' ? parsed : {};
     } catch (_) {
@@ -131,9 +148,9 @@
 
   // Split total prompt context into (uncached input_tokens, cache_read_tokens, cache_creation_tokens=0)
   // Matches CC Switch input_token_semantics=2 (input_tokens and cache_read_tokens are mutually exclusive).
-  function splitGeminiCacheTokens(sessionId, model, totalInputTokens, promptTokens, nowSec) {
+  function splitGeminiCacheTokens(sessionId, model, totalInputTokens, freshTurnTokens, nowSec) {
     const total = Math.max(1, Math.round(totalInputTokens || 0));
-    const freshPrompt = Math.max(1, Math.round(promptTokens || 0));
+    const fresh = Math.max(1, Math.round(freshTurnTokens || 0));
     if (!sessionId || sessionId === 'gemini-web:new') {
       return { inputTokens: total, cacheReadTokens: 0, cacheCreationTokens: 0 };
     }
@@ -148,7 +165,7 @@
       nowSec - prev.updatedAt <= CACHE_TTL_SEC &&
       prev.prefixTokens >= CACHE_MIN_TOKENS
     ) {
-      const maxCacheable = Math.max(0, total - freshPrompt);
+      const maxCacheable = Math.max(0, total - fresh);
       const cacheRead = Math.min(prev.prefixTokens, maxCacheable);
       if (cacheRead >= CACHE_MIN_TOKENS) {
         return {
@@ -162,29 +179,259 @@
     return { inputTokens: total, cacheReadTokens: 0, cacheCreationTokens: 0 };
   }
 
-  function recordSessionPrefixCache(sessionId, model, totalInputTokens, outputTokens, nowSec) {
+  function recordSessionPrefixCache(sessionId, model, totalInputTokens, outputTokens, nowSec, visibleOutputTokens = null) {
     if (!sessionId || sessionId === 'gemini-web:new') return;
-    const prefixTokens = Math.max(0, Math.round(totalInputTokens || 0)) + Math.max(0, Math.round(outputTokens || 0));
+    // In Gemini multi-turn conversations, only the visible answer (not internal thought tokens)
+    // is carried forward into subsequent turns' context window.
+    const carriedOutput = visibleOutputTokens !== null
+      ? Math.max(0, Math.round(visibleOutputTokens))
+      : Math.max(0, Math.round(outputTokens || 0));
+    const prefixTokens = Math.max(0, Math.round(totalInputTokens || 0)) + carriedOutput;
     if (prefixTokens <= 0) return;
 
     const map = loadSessionCacheMap();
+    const prev = map[sessionId];
     map[sessionId] = {
       model,
       prefixTokens,
+      cumulativeContextTokens: prefixTokens,
+      turnCount: (prev && typeof prev.turnCount === 'number' ? prev.turnCount : 0) + 1,
       updatedAt: nowSec,
     };
     saveSessionCacheMap(map);
   }
 
-  // CJK-aware token estimator (close to SentencePiece/Gemini tokenizer ratios)
+  // =========================================================================
+  // Gemini SentencePiece (256k vocab) Calibrated Token Estimator
+  // =========================================================================
+  // Models real Gemma 2 / Gemini 2.5 / 3.x tokenizer behavior:
+  // - Digits: strictly 1 token per digit (SentencePiece split_digits=true)
+  // - CJK Hanzi: ~0.68 tokens/char in running text (256k vocab includes frequent bigrams/words)
+  // - Hiragana/Katakana: ~0.60 tokens/char; Hangul: ~0.85 tokens/char
+  // - English/ASCII identifiers: camelCase & snake_case aware subword splitting
+  // - URLs / hex / base64 hashes: ~0.42 tokens/char (~2.4 chars/token)
+  // - Whitespace: single spaces merge with following word; code indents ~4 spaces/token; newlines ~1 token
+  // - Code operators & punctuation: common 2-char combos merge, standalone symbols ~0.85 tokens
+  // - Emoji / astral Unicode: ~1.8 tokens each
+  const TOKEN_SEGMENT_RE =
+    /(https?:\/\/[^\s<>"{}|\\^`[\]]+)|([0-9a-fA-F]{16,})|(\d+)|([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+)|([\u3040-\u30ff]+)|([\uac00-\ud7af]+)|([A-Za-z][A-Za-z0-9_']*)|(\r?\n+)|([ \t]{2,})|([\u3000-\u303f\uff00-\uffef]+)|(===|!==|==|!=|<=|>=|=>|->|::|\|\||&&|\*\*|\/\/|\/\*|\*\/|```|": "|", "|\(\)|\{\}|\[\])|([\uD800-\uDBFF][\uDC00-\uDFFF])|([^\s])/g;
+
+  function estimateAsciiWordTokens(word) {
+    // Split snake_case and camelCase identifiers into subwords
+    const parts = word.split(/_+/).filter(Boolean);
+    const underscoreCount = (word.match(/_/g) || []).length;
+    let tokens = underscoreCount * 0.55;
+
+    for (const part of parts) {
+      const subwords = part.match(/[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|$)|\d+/g) || [part];
+      for (const sw of subwords) {
+        if (/^\d+$/.test(sw)) {
+          tokens += sw.length; // split_digits=true
+        } else {
+          const len = sw.length;
+          if (len <= 5) {
+            tokens += 1.0;
+          } else if (len <= 9) {
+            tokens += 1.25;
+          } else if (len <= 14) {
+            tokens += len / 4.3;
+          } else {
+            tokens += len / 3.9;
+          }
+        }
+      }
+    }
+    return tokens;
+  }
+
   function estimateTokens(text) {
     if (!text) return 0;
-    const cleaned = String(text).trim();
-    if (!cleaned) return 0;
-    const cjkMatches = cleaned.match(/[\u3000-\u9fff\uf900-\ufaff\uac00-\ud7af]/g);
-    const cjkCount = cjkMatches ? cjkMatches.length : 0;
-    const nonCjkCount = Math.max(0, cleaned.length - cjkCount);
-    return Math.max(1, Math.round(cjkCount * 0.9 + nonCjkCount / 3.8));
+    const str = String(text);
+    if (!str.trim()) return 0;
+
+    let tokens = 0;
+    TOKEN_SEGMENT_RE.lastIndex = 0;
+    let m;
+    while ((m = TOKEN_SEGMENT_RE.exec(str)) !== null) {
+      if (m[1]) {
+        // URL
+        tokens += Math.max(3, m[1].length * 0.42);
+      } else if (m[2]) {
+        // Long hex hash / UUID / token
+        tokens += m[2].length * 0.45;
+      } else if (m[3]) {
+        // Digits: Gemini SentencePiece splits every digit into its own token
+        tokens += m[3].length;
+      } else if (m[4]) {
+        // CJK Hanzi run: longer runs benefit from multi-char vocab entries (~0.68 tok/char)
+        const len = m[4].length;
+        tokens += len <= 2 ? len * 0.85 : len * 0.68;
+      } else if (m[5]) {
+        // Japanese Hiragana/Katakana
+        tokens += m[5].length * 0.6;
+      } else if (m[6]) {
+        // Korean Hangul
+        tokens += m[6].length * 0.85;
+      } else if (m[7]) {
+        // ASCII word / identifier
+        tokens += estimateAsciiWordTokens(m[7]);
+      } else if (m[8]) {
+        // Newlines: \n or \n\n usually 1 token, longer runs ceil(len/2)
+        const nlCount = (m[8].match(/\n/g) || []).length;
+        tokens += nlCount <= 2 ? 1.0 : Math.ceil(nlCount / 2);
+      } else if (m[9]) {
+        // Multi-space indentation or tabs (256k vocab has dedicated 2/4/8 space tokens)
+        tokens += Math.max(1, Math.ceil(m[9].length / 4));
+      } else if (m[10]) {
+        // Full-width CJK punctuation
+        tokens += m[10].length * 0.85;
+      } else if (m[11]) {
+        // Common multi-char code operators / JSON delimiters
+        tokens += 1.0;
+      } else if (m[12]) {
+        // Astral Unicode / Emoji
+        tokens += 1.8;
+      } else if (m[13]) {
+        // Single punctuation / symbol / other BMP char
+        tokens += 0.85;
+      }
+    }
+
+    return Math.max(1, Math.round(tokens));
+  }
+
+  // Estimate tokens from a rendered DOM container, compensating for Markdown syntax stripped by innerText
+  // (code fences, preserved code indentation, table pipes, hyperlink URLs, headings/lists)
+  function estimateDomContainerTokens(container) {
+    if (!container) return 0;
+    try {
+      const baseText = (container.innerText || container.textContent || '').trim();
+      if (!baseText) return 0;
+
+      let tokens = estimateTokens(baseText);
+
+      // Compensate code blocks: fence tokens + preserved raw indentation often collapsed in innerText
+      const preBlocks = container.querySelectorAll('pre');
+      if (preBlocks.length > 0) {
+        tokens += preBlocks.length * 5; // ```lang\n ... \n```
+        for (const pre of preBlocks) {
+          const rawCode = pre.textContent || '';
+          const visibleCode = pre.innerText || '';
+          if (rawCode.length > visibleCode.length + 10) {
+            tokens += Math.round((rawCode.length - visibleCode.length) * 0.25);
+          }
+        }
+      }
+
+      // Compensate Markdown tables (| col | col | and |---|---|)
+      const tableCells = container.querySelectorAll('table td, table th');
+      if (tableCells.length > 0) {
+        tokens += Math.round(tableCells.length * 1.4);
+      }
+
+      // Compensate hyperlink URLs hidden behind anchor text in rendered DOM
+      const links = container.querySelectorAll('a[href]');
+      for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        const label = (a.innerText || '').trim();
+        if (/^https?:\/\//i.test(href) && !label.includes(href.slice(0, 24))) {
+          tokens += Math.min(40, estimateTokens(href) + 3);
+        }
+      }
+
+      // Compensate block-level Markdown markers (### headings, - list items, > quotes)
+      const mdBlocks = container.querySelectorAll('h1, h2, h3, h4, li, blockquote');
+      if (mdBlocks.length > 0) {
+        tokens += Math.round(mdBlocks.length * 1.5);
+      }
+
+      return Math.max(1, Math.round(tokens));
+    } catch (_) {
+      return estimateTokens((container.innerText || container.textContent || '').trim());
+    }
+  }
+
+  // Estimate multimodal attachment tokens (images, PDFs, code/text files, audio, video) inside a container
+  function estimateAttachmentTokensInContainer(container) {
+    if (!container) return 0;
+    let total = 0;
+    const countedEls = new Set();
+
+    try {
+      // 1. Uploaded images (exclude tiny UI icons / avatars)
+      const imgs = container.querySelectorAll('img');
+      for (const img of imgs) {
+        const w = img.naturalWidth || img.width || img.clientWidth || 0;
+        const h = img.naturalHeight || img.height || img.clientHeight || 0;
+        const src = img.getAttribute('src') || '';
+        const alt = (img.getAttribute('alt') || '').toLowerCase();
+        if (w > 0 && w < 48 && h > 0 && h < 48) continue;
+        if (/avatar|profile|icon|logo/i.test(alt) || /googleusercontent\.com\/a\//i.test(src)) continue;
+        if (src.startsWith('blob:') || src.startsWith('data:image/') || w >= 64 || h >= 64) {
+          // High-res images can tile into multiple 768x768 crops (~258 tokens each)
+          const tiles = w > 1024 || h > 1024 ? Math.min(4, Math.ceil((w * h) / (768 * 768))) : 1;
+          total += tiles * TOKENS_PER_IMAGE_BASE;
+          countedEls.add(img);
+        }
+      }
+
+      // 2. File chips / uploaded document previews
+      const fileSelectors = [
+        'uploader-file-preview',
+        '[data-test-id*="file-preview" i]',
+        '[data-test-id*="attachment" i]',
+        '.file-preview-container',
+        '.attachment-chip',
+        '.file-chip',
+      ];
+      for (const sel of fileSelectors) {
+        const chips = container.querySelectorAll(sel);
+        for (const chip of chips) {
+          if (countedEls.has(chip)) continue;
+          countedEls.add(chip);
+          // Skip if it's purely wrapping an image we already counted
+          if (chip.querySelector('img') && Array.from(chip.querySelectorAll('img')).some((i) => countedEls.has(i))) {
+            continue;
+          }
+          const label = (chip.innerText || chip.textContent || chip.getAttribute('aria-label') || '').toLowerCase();
+          if (/\.pdf\b|pdf/i.test(label)) {
+            const pageMatch = label.match(/(\d+)\s*(?:pages?|页|p\b)/i);
+            const pages = pageMatch ? Math.max(1, Math.min(500, parseInt(pageMatch[1], 10))) : DEFAULT_PDF_PAGES_ESTIMATE;
+            total += pages * TOKENS_PER_PDF_PAGE;
+          } else if (/\.(mp3|wav|m4a|ogg|flac|aac)\b|audio|音频/i.test(label)) {
+            total += DEFAULT_AUDIO_TOKENS;
+          } else if (/\.(mp4|mov|webm|mkv|avi)\b|video|视频/i.test(label)) {
+            total += DEFAULT_VIDEO_TOKENS;
+          } else if (/\.(png|jpe?g|webp|gif|bmp|heic)\b|image|图片/i.test(label)) {
+            total += TOKENS_PER_IMAGE_BASE;
+          } else {
+            // Code / text / CSV / Office document
+            const sizeMatch = label.match(/(\d+(?:\.\d+)?)\s*(kb|mb|b)\b/i);
+            if (sizeMatch) {
+              const num = parseFloat(sizeMatch[1]);
+              const unit = sizeMatch[2].toLowerCase();
+              const bytes = unit === 'mb' ? num * 1024 * 1024 : unit === 'kb' ? num * 1024 : num;
+              total += Math.max(100, Math.min(120000, Math.round(bytes / 3.8)));
+            } else {
+              total += DEFAULT_CODE_FILE_TOKENS;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return total;
+  }
+
+  function estimateComposerAttachmentTokens() {
+    try {
+      const composer =
+        document.querySelector('input-area-v2, .input-area-container, form, fieldset') ||
+        document.querySelector('rich-textarea')?.parentElement?.parentElement;
+      return estimateAttachmentTokensInContainer(composer);
+    } catch (_) {
+      return 0;
+    }
   }
 
   function extractUrl(input) {
@@ -284,14 +531,85 @@
     return Array.from(document.querySelectorAll('message-content, .model-response-text'));
   }
 
+  function getVisibleResponseContainer(node) {
+    if (!node) return null;
+    try {
+      return node.querySelector('message-content, .markdown, .model-response-text') || node;
+    } catch (_) {
+      return node;
+    }
+  }
+
   function getResponseText(node) {
     if (!node) return '';
     try {
-      const markdown = node.querySelector('message-content, .markdown, .model-response-text');
-      return ((markdown || node).innerText || '').trim();
+      const container = getVisibleResponseContainer(node);
+      return ((container || node).innerText || '').trim();
     } catch (_) {
       return '';
     }
+  }
+
+  // Extract hidden/collapsed or expanded thinking process text from a model-response node
+  function extractThoughtTextFromNode(node) {
+    if (!node) return '';
+    try {
+      const thoughtSelectors = [
+        'model-thoughts',
+        '.thoughts-container',
+        '.thought-content',
+        '.thoughts-content',
+        '[data-test-id*="thought" i]',
+        'mat-expansion-panel .markdown',
+      ];
+      const parts = [];
+      const seen = new Set();
+      const mainContainer = getVisibleResponseContainer(node);
+
+      for (const sel of thoughtSelectors) {
+        const els = node.querySelectorAll(sel);
+        for (const el of els) {
+          if (el === mainContainer || (mainContainer && mainContainer.contains(el))) continue;
+          if (seen.has(el)) continue;
+          seen.add(el);
+          // Use textContent so collapsed/display:none thinking blocks are still captured!
+          const raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          // Strip common toggle header labels like "Show thinking" / "显示思考过程"
+          const cleaned = raw.replace(/^(show|hide)\s+thinking|^(显示|隐藏)思考(过程)?/i, '').trim();
+          if (cleaned.length >= 12) {
+            parts.push(cleaned);
+          }
+        }
+      }
+      return parts.join('\n');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // Extract full output breakdown from a model-response DOM node (visible answer + thoughts + tool outputs)
+  function estimateFullDomResponseTokens(node, model, firstTokenMs, latencyMs) {
+    const mainContainer = getVisibleResponseContainer(node);
+    const visibleText = getResponseText(node);
+    const visibleTokens = mainContainer ? estimateDomContainerTokens(mainContainer) : estimateTokens(visibleText);
+
+    const thoughtText = extractThoughtTextFromNode(node);
+    let thoughtTokens = thoughtText ? estimateTokens(thoughtText) : 0;
+
+    // Fallback when Gemini lazy-loads collapsed thoughts only on click:
+    // If this is a thinking model and time-to-first-visible-token was long (> 4.5s),
+    // estimate implicit thinking tokens conservatively (~45 tok/s after 1.5s network/prefill overhead).
+    if (thoughtTokens === 0 && isThinkingModel(model) && typeof firstTokenMs === 'number' && firstTokenMs >= 4500) {
+      const thinkingSec = Math.max(0, (firstTokenMs - 1500) / 1000);
+      thoughtTokens = Math.min(16000, Math.round(thinkingSec * 45));
+    }
+
+    return {
+      visibleText,
+      visibleTokens,
+      thoughtTokens,
+      totalOutputTokens: Math.max(1, visibleTokens + thoughtTokens),
+    };
   }
 
   function isGeneratingInDOM() {
@@ -312,9 +630,11 @@
     return false;
   }
 
-  // Estimate full conversation context visible in DOM + current prompt
-  function estimateTotalInputTokens(promptText, excludeLastResponse = false) {
-    let contextText = '';
+  // Estimate full conversation context visible in DOM + attachments + monotonic session history floor
+  function estimateTotalInputTokens(promptText, excludeLastResponse = false, sessionId = null, extraAttachmentTokens = 0) {
+    let domTokens = SYSTEM_OVERHEAD_TOKENS;
+    let attachmentTokens = Math.max(0, Math.round(extraAttachmentTokens || 0));
+
     try {
       const queryNodes = Array.from(document.querySelectorAll('user-query, .query-text'));
       const respNodes = getResponseNodes();
@@ -322,34 +642,71 @@
         ? respNodes.slice(0, -1)
         : respNodes;
 
-      const parts = [];
       for (const n of queryNodes) {
         const t = (n.innerText || '').trim();
-        if (t) parts.push(t);
+        if (t) domTokens += estimateTokens(t) + 4; // +4 role/turn framing
+        attachmentTokens += estimateAttachmentTokensInContainer(n);
       }
       for (const n of keptRespNodes) {
-        const t = getResponseText(n);
-        if (t) parts.push(t);
+        const container = getVisibleResponseContainer(n);
+        const t = container ? estimateDomContainerTokens(container) : estimateTokens(getResponseText(n));
+        if (t > 0) domTokens += t + 4;
       }
-      contextText = parts.join('\n');
     } catch (_) {}
 
     const effectivePrompt = promptText || getLastUserQueryText();
     const promptTokens = estimateTokens(effectivePrompt);
-    const contextTokens = estimateTokens(contextText);
-    const totalInputTokens = contextTokens > promptTokens
-      ? contextTokens
-      : Math.max(1, promptTokens + Math.round(contextTokens * 0.8));
+    const freshTurnTokens = Math.max(1, promptTokens + Math.max(0, Math.round(extraAttachmentTokens || 0)));
 
-    return { totalInputTokens, promptTokens };
+    // If current prompt hasn't been appended to DOM yet (e.g., right on submit), include it
+    let totalInputTokens = domTokens + attachmentTokens;
+    if (domTokens <= SYSTEM_OVERHEAD_TOKENS + promptTokens) {
+      totalInputTokens = Math.max(totalInputTokens, SYSTEM_OVERHEAD_TOKENS + promptTokens + attachmentTokens);
+    }
+
+    // Monotonic context floor: protect against Gemini Web virtual scrolling unloading older turns!
+    const sid = sessionId || getSessionId();
+    if (sid && sid !== 'gemini-web:new') {
+      const map = loadSessionCacheMap();
+      const prev = map[sid];
+      if (prev && typeof prev.cumulativeContextTokens === 'number' && prev.cumulativeContextTokens > 0) {
+        const historyFloor = prev.cumulativeContextTokens + freshTurnTokens + 4;
+        if (historyFloor > totalInputTokens) {
+          totalInputTokens = historyFloor;
+        }
+      }
+    }
+
+    return {
+      totalInputTokens: Math.max(1, Math.round(totalInputTokens)),
+      promptTokens: freshTurnTokens,
+      attachmentTokens,
+    };
   }
 
-  // Gemini StreamGenerate sends cumulative text snapshots across chunks.
-  // Extract the longest response text snapshot rather than summing all frames.
+  // Extract official usageMetadata (if present), answer text, and thought text from Gemini StreamGenerate frames.
   // Only fall back to reading DOM if the user is still viewing the same conversation!
-  function extractLongestTextFromStream(rawStreamText, expectedSessionId) {
-    let best = '';
+  function extractStreamMetrics(rawStreamText, expectedSessionId) {
+    let bestAnswer = '';
+    let bestThought = '';
+    let exactUsage = null;
+
     try {
+      // 1. Check if payload embeds official Gemini usageMetadata counters
+      const promptMatch = rawStreamText.match(/"promptTokenCount"\s*:\s*(\d+)/);
+      const candMatch = rawStreamText.match(/"candidatesTokenCount"\s*:\s*(\d+)/);
+      if (promptMatch && candMatch) {
+        const thoughtMatch = rawStreamText.match(/"thoughtsTokenCount"\s*:\s*(\d+)/);
+        const cachedMatch = rawStreamText.match(/"cachedContentTokenCount"\s*:\s*(\d+)/);
+        exactUsage = {
+          promptTokenCount: parseInt(promptMatch[1], 10),
+          candidatesTokenCount: parseInt(candMatch[1], 10),
+          thoughtsTokenCount: thoughtMatch ? parseInt(thoughtMatch[1], 10) : 0,
+          cachedContentTokenCount: cachedMatch ? parseInt(cachedMatch[1], 10) : 0,
+        };
+      }
+
+      // 2. Extract cumulative answer & thought snapshots from StreamGenerate JSON frames
       const lines = rawStreamText.split('\n');
       for (const line of lines) {
         const trimmed = line.trim();
@@ -371,7 +728,23 @@
                 const parts = cand?.[1];
                 if (Array.isArray(parts)) {
                   const joined = parts.filter((x) => typeof x === 'string').join('\n');
-                  if (joined.length > best.length) best = joined;
+                  if (joined.length > bestAnswer.length) bestAnswer = joined;
+                }
+                // Gemini StreamGenerate often stores thought text in cand[37][0][0]
+                const thoughtBlock = cand?.[37];
+                if (Array.isArray(thoughtBlock)) {
+                  const flatThoughts = [];
+                  const collectStrings = (arr, depth = 0) => {
+                    if (depth > 4 || !arr) return;
+                    if (typeof arr === 'string' && arr.length > 8) {
+                      flatThoughts.push(arr);
+                    } else if (Array.isArray(arr)) {
+                      for (const item of arr) collectStrings(item, depth + 1);
+                    }
+                  };
+                  collectStrings(thoughtBlock);
+                  const joinedThought = flatThoughts.join('\n');
+                  if (joinedThought.length > bestThought.length) bestThought = joinedThought;
                 }
               }
             }
@@ -380,13 +753,20 @@
       }
     } catch (_) {}
 
-    if (!best && expectedSessionId && getSessionId() === expectedSessionId) {
+    let usedDomFallback = false;
+    if (!bestAnswer && expectedSessionId && getSessionId() === expectedSessionId) {
       const responses = getResponseNodes();
       if (responses.length > 0) {
-        best = getResponseText(responses[responses.length - 1]);
+        const lastNode = responses[responses.length - 1];
+        bestAnswer = getResponseText(lastNode);
+        if (!bestThought) {
+          bestThought = extractThoughtTextFromNode(lastNode);
+        }
+        usedDomFallback = true;
       }
     }
-    return best;
+
+    return { bestAnswer, bestThought, exactUsage, usedDomFallback };
   }
 
   function updateBadge(text, ok = true) {
@@ -580,7 +960,8 @@
         record.model,
         cacheMeta.totalInputTokens,
         record.output_tokens,
-        completedAtSec
+        completedAtSec,
+        typeof cacheMeta.visibleOutputTokens === 'number' ? cacheMeta.visibleOutputTokens : null
       );
     }
 
@@ -636,6 +1017,55 @@
     return 'gemini-web:new';
   }
 
+  function buildNetRecord(reqCtx, rawText, status, latencyMs, firstTokenMs, split, totalInputTokens) {
+    const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
+    const metrics = extractStreamMetrics(rawText, finalSessionId);
+
+    let inputTokens = split.inputTokens;
+    let cacheReadTokens = split.cacheReadTokens;
+    let outputTokens = 0;
+    let visibleOutputTokens = 0;
+    let effectiveTotalInput = totalInputTokens;
+
+    if (metrics.exactUsage) {
+      // Exact official counters from payload!
+      const u = metrics.exactUsage;
+      cacheReadTokens = u.cachedContentTokenCount || 0;
+      inputTokens = Math.max(1, (u.promptTokenCount || 0) - cacheReadTokens);
+      effectiveTotalInput = u.promptTokenCount || totalInputTokens;
+      visibleOutputTokens = u.candidatesTokenCount || 0;
+      outputTokens = visibleOutputTokens + (u.thoughtsTokenCount || 0);
+    } else {
+      visibleOutputTokens = estimateTokens(metrics.bestAnswer);
+      let thoughtTokens = estimateTokens(metrics.bestThought);
+      if (thoughtTokens === 0 && isThinkingModel(reqCtx.model) && typeof firstTokenMs === 'number' && firstTokenMs >= 4500) {
+        const thinkingSec = Math.max(0, (firstTokenMs - 1500) / 1000);
+        thoughtTokens = Math.min(16000, Math.round(thinkingSec * 45));
+      }
+      outputTokens = Math.max(0, visibleOutputTokens + thoughtTokens);
+    }
+
+    return {
+      record: {
+        model: reqCtx.model,
+        request_model: `gemini-web/${reqCtx.model}`,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        cache_read_tokens: cacheReadTokens,
+        cache_creation_tokens: 0,
+        latency_ms: latencyMs,
+        first_token_ms: firstTokenMs,
+        status_code: status,
+        session_id: finalSessionId,
+        created_at: reqCtx.createdAt,
+      },
+      cacheMeta: {
+        totalInputTokens: effectiveTotalInput,
+        visibleOutputTokens,
+      },
+    };
+  }
+
   function installFetchHook() {
     const targetWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const origFetch = targetWin.fetch;
@@ -652,11 +1082,12 @@
       const initialSessionId = getSessionId();
       const pending = pendingSubmits.get(initialSessionId);
       const promptText = extractPromptFromBody(init && init.body) || (pending && pending.promptText) || '';
-      const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false);
+      const composerAttTokens = (pending && pending.composerAttachmentTokens) || estimateComposerAttachmentTokens();
+      const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false, initialSessionId, composerAttTokens);
       const model = getConfiguredModel();
       const split = splitGeminiCacheTokens(initialSessionId, model, totalInputTokens, promptTokens, createdAt);
 
-      const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart };
+      const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart, createdAt };
       activeNetRequests.add(reqCtx);
       refreshBadgeForCurrentRoute();
 
@@ -670,24 +1101,8 @@
             if (!reader) {
               activeNetRequests.delete(reqCtx);
               const latencyMs = Math.round(performance.now() - tStart);
-              const finalSessionId = resolveNetFinalSessionId(reqCtx, '');
-              sendToBridge(
-                {
-                  model,
-                  request_model: `gemini-web/${model}`,
-                  input_tokens: split.inputTokens,
-                  output_tokens: 0,
-                  cache_read_tokens: split.cacheReadTokens,
-                  cache_creation_tokens: 0,
-                  latency_ms: latencyMs,
-                  first_token_ms: null,
-                  status_code: status,
-                  session_id: finalSessionId,
-                  created_at: createdAt,
-                },
-                'net',
-                { totalInputTokens }
-              );
+              const { record, cacheMeta } = buildNetRecord(reqCtx, '', status, latencyMs, null, split, totalInputTokens);
+              sendToBridge(record, 'net', cacheMeta);
               return response;
             }
 
@@ -709,26 +1124,16 @@
                 activeNetRequests.delete(reqCtx);
                 const latencyMs = Math.round(performance.now() - tStart);
                 setTimeout(() => {
-                  const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
-                  const outputText = extractLongestTextFromStream(rawText, finalSessionId);
-                  const outputTokens = estimateTokens(outputText);
-                  sendToBridge(
-                    {
-                      model,
-                      request_model: `gemini-web/${model}`,
-                      input_tokens: split.inputTokens,
-                      output_tokens: outputTokens,
-                      cache_read_tokens: split.cacheReadTokens,
-                      cache_creation_tokens: 0,
-                      latency_ms: latencyMs,
-                      first_token_ms: firstTokenMs,
-                      status_code: status,
-                      session_id: finalSessionId,
-                      created_at: createdAt,
-                    },
-                    'net',
-                    { totalInputTokens }
+                  const { record, cacheMeta } = buildNetRecord(
+                    reqCtx,
+                    rawText,
+                    status,
+                    latencyMs,
+                    firstTokenMs,
+                    split,
+                    totalInputTokens
                   );
+                  sendToBridge(record, 'net', cacheMeta);
                 }, 150);
               } catch (err) {
                 activeNetRequests.delete(reqCtx);
@@ -808,12 +1213,13 @@
         const initialSessionId = getSessionId();
         const pending = pendingSubmits.get(initialSessionId);
         const promptText = extractPromptFromBody(body) || (pending && pending.promptText) || '';
-        const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false);
+        const composerAttTokens = (pending && pending.composerAttachmentTokens) || estimateComposerAttachmentTokens();
+        const { totalInputTokens, promptTokens } = estimateTotalInputTokens(promptText, false, initialSessionId, composerAttTokens);
         const model = getConfiguredModel();
         const split = splitGeminiCacheTokens(initialSessionId, model, totalInputTokens, promptTokens, createdAt);
         let firstTokenMs = null;
 
-        const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart };
+        const reqCtx = { initialSessionId, sessionId: initialSessionId, model, tStart, createdAt };
         activeNetRequests.add(reqCtx);
         refreshBadgeForCurrentRoute();
 
@@ -828,26 +1234,16 @@
             const rawText = this.responseText || '';
             const status = this.status || 200;
             setTimeout(() => {
-              const finalSessionId = resolveNetFinalSessionId(reqCtx, rawText);
-              const outputText = extractLongestTextFromStream(rawText, finalSessionId);
-              const outputTokens = estimateTokens(outputText);
-              sendToBridge(
-                {
-                  model,
-                  request_model: `gemini-web/${model}`,
-                  input_tokens: split.inputTokens,
-                  output_tokens: outputTokens,
-                  cache_read_tokens: split.cacheReadTokens,
-                  cache_creation_tokens: 0,
-                  latency_ms: latencyMs,
-                  first_token_ms: firstTokenMs,
-                  status_code: status,
-                  session_id: finalSessionId,
-                  created_at: createdAt,
-                },
-                'net',
-                { totalInputTokens }
+              const { record, cacheMeta } = buildNetRecord(
+                reqCtx,
+                rawText,
+                status,
+                latencyMs,
+                firstTokenMs,
+                split,
+                totalInputTokens
               );
+              sendToBridge(record, 'net', cacheMeta);
             }, 150);
           }
         });
@@ -864,11 +1260,13 @@
   function installDomFallbackTracker() {
     function markUserSubmit() {
       const promptText = getPromptInputText();
-      if (!promptText) return;
+      const composerAttachmentTokens = estimateComposerAttachmentTokens();
+      if (!promptText && composerAttachmentTokens === 0) return;
+
       const sessionId = getSessionId();
       const nodes = getResponseNodes();
       const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
-      const inputSnapshot = estimateTotalInputTokens(promptText, false);
+      const inputSnapshot = estimateTotalInputTokens(promptText, false, sessionId, composerAttachmentTokens);
       const captured = {
         tStart: performance.now(),
         createdAt: Math.floor(Date.now() / 1000),
@@ -877,6 +1275,7 @@
         baselineCount: nodes.length,
         baselineLastNode: lastNode,
         baselineLastTextLen: lastNode ? getResponseText(lastNode).length : 0,
+        composerAttachmentTokens,
         inputSnapshot,
       };
       pendingSubmits.set(sessionId, captured);
@@ -941,7 +1340,23 @@
       const targetNode = turn.node && document.contains(turn.node)
         ? turn.node
         : (nodes.length > turn.baselineCount ? nodes[nodes.length - 1] : null);
-      const outputText = getResponseText(targetNode) || turn.lastText || '';
+
+      const latencyMs = Math.max(100, Math.round(turn.lastUpdateAt - turn.tStart));
+      const firstTokenMs = turn.firstTokenMs !== null ? Math.min(turn.firstTokenMs, latencyMs) : null;
+
+      let outputTokens = 0;
+      let visibleOutputTokens = 0;
+      let outputText = '';
+      if (targetNode) {
+        const est = estimateFullDomResponseTokens(targetNode, turn.model, firstTokenMs, latencyMs);
+        outputText = est.visibleText || turn.lastText || '';
+        visibleOutputTokens = est.visibleTokens;
+        outputTokens = est.totalOutputTokens;
+      } else if (turn.lastText) {
+        outputText = turn.lastText;
+        visibleOutputTokens = estimateTokens(outputText);
+        outputTokens = visibleOutputTokens;
+      }
 
       clearDomTurn(turn.sessionId);
       pendingSubmits.delete(turn.sessionId);
@@ -949,12 +1364,10 @@
       // Skip if network hook already reported this session's turn
       const lastNet = lastNetworkIngestBySession.get(turn.sessionId) || 0;
       if (Date.now() - lastNet < 10000) return;
-      if (!outputText || outputText.length < 1) return;
+      if (!outputText || outputText.length < 1 || outputTokens < 1) return;
 
-      const latencyMs = Math.max(100, Math.round(turn.lastUpdateAt - turn.tStart));
-      const firstTokenMs = turn.firstTokenMs !== null ? Math.min(turn.firstTokenMs, latencyMs) : null;
-      const { totalInputTokens, promptTokens } = turn.inputSnapshot || estimateTotalInputTokens(turn.promptText, true);
-      const outputTokens = estimateTokens(outputText);
+      const { totalInputTokens, promptTokens } = turn.inputSnapshot ||
+        estimateTotalInputTokens(turn.promptText, true, turn.sessionId, 0);
       const split = splitGeminiCacheTokens(turn.sessionId, turn.model, totalInputTokens, promptTokens, turn.createdAt);
 
       sendToBridge(
@@ -972,7 +1385,7 @@
           created_at: turn.createdAt,
         },
         'dom',
-        { totalInputTokens }
+        { totalInputTokens, visibleOutputTokens }
       );
     }
 
@@ -1019,8 +1432,6 @@
 
       // Case B: No active turn for this conversation yet
       if (!existingTurn) {
-        // If a network request is already actively tracking this session, no need to start a duplicate DOM turn
-        // unless we want DOM as backup; starting it is fine only when generating or new response node appears.
         const hasNewResponseNode = Boolean(
           pending &&
           (nodes.length > pending.baselineCount ||
@@ -1028,7 +1439,6 @@
         );
 
         if (generating || hasNewResponseNode) {
-          // If this session was just ingested by network hook, do not re-create a DOM turn
           const lastNet = lastNetworkIngestBySession.get(currentSid) || 0;
           if (!pending && Date.now() - lastNet < 10000) return;
 
@@ -1040,7 +1450,7 @@
           const model = getConfiguredModel();
           const inputSnapshot = pending && pending.inputSnapshot
             ? pending.inputSnapshot
-            : estimateTotalInputTokens(promptText, true);
+            : estimateTotalInputTokens(promptText, true, currentSid, 0);
 
           const isAlreadyNewNode = Boolean(
             lastNode && (nodes.length > baselineCount || lastNode !== baselineLastNode)
@@ -1191,6 +1601,7 @@
   GM_registerMenuCommand('Set Gemini Model ID', promptModelOverride);
   GM_registerMenuCommand('Reset Session Cache Estimator', () => {
     GM_setValue(CACHE_STATE_KEY, '{}');
+    GM_setValue(LEGACY_CACHE_STATE_KEY, '{}');
     updateBadge('CC Switch: session cache reset', true);
   });
   GM_registerMenuCommand('Toggle Status Badge', () => {
@@ -1208,6 +1619,12 @@
   installFetchHook();
   installXhrHook();
   installDomFallbackTracker();
+
+  // Re-check hooks after frameworks (e.g., Angular/Zone.js) finish bootstrapping
+  setTimeout(() => {
+    installFetchHook();
+    installXhrHook();
+  }, 1500);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountBadge);
